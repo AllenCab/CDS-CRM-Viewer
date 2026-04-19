@@ -134,6 +134,7 @@
   <label class="btn primary" for="dbFile">Open crm.sqlite…</label>
   <input id="dbFile" type="file" accept=".sqlite,.db" hidden>
   <button id="reloadBtn" title="Reload last file">Reload</button>
+  <button id="outboxBtn" title="Pick the envelopes/outbox folder so Save writes there directly">Connect Outbox…</button>
 </header>
 
 <main>
@@ -201,11 +202,11 @@
     <button id="sheetSave" class="primary">Save → Share</button>
   </div>
   <div class="hint">
-    Saving builds an envelope. On iPhone, tap <b>Share</b> →
-    <b>Save to Files</b> → pick
-    <code>OneDrive › CDS-CRM › Library › envelopes › outbox</code>.
-    On a desktop, the file downloads — drop it into the same outbox folder.
-    Within a minute the coordinator applies it.
+    <b>Desktop:</b> click <b>Connect Outbox…</b> once and pick
+    <code>OneDrive › CDS.Work Hub › CDS-CRM › Library › envelopes › outbox</code>.
+    After that, every <b>Save</b> writes the envelope straight into the outbox.<br>
+    <b>iPhone:</b> tap <b>Save</b> → <b>Save to Files</b> → pick the same
+    <code>outbox</code> folder. Within ~5 minutes the coordinator applies it.
   </div>
 </div>
 
@@ -485,7 +486,26 @@ function shareEnvelope(env) {
   const filename = `${env.envelope_id}.json`;
   const blob = new Blob([json], { type: "application/json" });
 
-  // Prefer the Web Share API with file (works on iOS Safari → Save to Files).
+  // 1) Best path (desktop Edge/Chrome): write straight into the connected
+  //    outbox folder via the File System Access API.
+  if (outboxDir) {
+    writeToOutbox(filename, blob).then(ok => {
+      if (ok) {
+        toast(`Saved → outbox/${filename}`);
+        closeSheet();
+      } else {
+        // Permission lost — fall through to share/download.
+        tryShareOrDownload(filename, blob);
+      }
+    });
+    return;
+  }
+
+  tryShareOrDownload(filename, blob);
+}
+
+function tryShareOrDownload(filename, blob) {
+  // iOS / Safari path: Web Share with file → Save to Files.
   const file = new File([blob], filename, { type: "application/json" });
   if (navigator.canShare && navigator.canShare({ files: [file] })) {
     navigator.share({ files: [file], title: "CRM envelope" })
@@ -514,6 +534,139 @@ $("#sheetSave").addEventListener("click", () => {
 });
 inContact.addEventListener("change", refreshDeals);
 inContact.addEventListener("input", refreshDeals);
+
+// =====================================================================
+// Outbox folder (File System Access API) — write envelopes directly
+// =====================================================================
+let outboxDir = null;          // FileSystemDirectoryHandle when connected
+const IDB_NAME = "cds-crm-viewer";
+const IDB_STORE = "handles";
+const IDB_KEY = "outboxDir";
+
+function idb() {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open(IDB_NAME, 1);
+    req.onupgradeneeded = () => req.result.createObjectStore(IDB_STORE);
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+async function idbGet(key) {
+  const db = await idb();
+  return new Promise((res, rej) => {
+    const tx = db.transaction(IDB_STORE, "readonly");
+    const r = tx.objectStore(IDB_STORE).get(key);
+    r.onsuccess = () => res(r.result || null);
+    r.onerror = () => rej(r.error);
+  });
+}
+async function idbSet(key, val) {
+  const db = await idb();
+  return new Promise((res, rej) => {
+    const tx = db.transaction(IDB_STORE, "readwrite");
+    tx.objectStore(IDB_STORE).put(val, key);
+    tx.oncomplete = () => res();
+    tx.onerror = () => rej(tx.error);
+  });
+}
+
+async function ensurePermission(handle, mode = "readwrite") {
+  if (!handle) return false;
+  if ((await handle.queryPermission({ mode })) === "granted") return true;
+  return (await handle.requestPermission({ mode })) === "granted";
+}
+
+async function writeToOutbox(filename, blob) {
+  try {
+    if (!(await ensurePermission(outboxDir))) return false;
+    const fh = await outboxDir.getFileHandle(filename, { create: true });
+    const ws = await fh.createWritable();
+    await ws.write(blob);
+    await ws.close();
+    return true;
+  } catch (e) {
+    console.error("writeToOutbox failed:", e);
+    return false;
+  }
+}
+
+function setOutboxLabel() {
+  const btn = document.getElementById("outboxBtn");
+  if (!btn) return;
+  if (outboxDir) {
+    btn.textContent = `Outbox: ${outboxDir.name} ✓`;
+    btn.title = "Click to change the outbox folder";
+  } else {
+    btn.textContent = "Connect Outbox…";
+    btn.title = "Pick the envelopes/outbox folder so Save writes there directly";
+  }
+}
+
+async function pickOutbox() {
+  if (!window.showDirectoryPicker) {
+    toast("This browser can't pick folders. Use the Save → Share fallback.");
+    return;
+  }
+  try {
+    const dir = await window.showDirectoryPicker({ id: "cds-crm-outbox", mode: "readwrite" });
+    if (!(await ensurePermission(dir))) { toast("Permission denied."); return; }
+    outboxDir = dir;
+    await idbSet(IDB_KEY, dir);
+    setOutboxLabel();
+    toast(`Outbox connected: ${dir.name}`);
+  } catch (e) {
+    if (e.name !== "AbortError") console.error(e);
+  }
+}
+
+async function restoreOutbox() {
+  try {
+    const dir = await idbGet(IDB_KEY);
+    if (!dir) return;
+    // Re-grant permission silently if possible; otherwise wait for click.
+    if ((await dir.queryPermission({ mode: "readwrite" })) === "granted") {
+      outboxDir = dir;
+    } else {
+      // Stash but don't activate until user re-grants on next button click.
+      outboxDir = null;
+      const btn = document.getElementById("outboxBtn");
+      if (btn) {
+        btn.textContent = `Reconnect ${dir.name}…`;
+        btn.onclick = async () => {
+          if (await ensurePermission(dir)) {
+            outboxDir = dir; setOutboxLabel(); toast("Outbox reconnected.");
+            btn.onclick = pickOutbox;
+          } else {
+            pickOutbox();
+          }
+        };
+        return;
+      }
+    }
+    setOutboxLabel();
+  } catch (e) { console.warn("restoreOutbox:", e); }
+}
+
+document.getElementById("outboxBtn").addEventListener("click", pickOutbox);
+restoreOutbox();
+
+// Tiny toast helper
+function toast(msg) {
+  let t = document.getElementById("__toast");
+  if (!t) {
+    t = document.createElement("div");
+    t.id = "__toast";
+    t.style.cssText = "position:fixed;left:50%;bottom:24px;transform:translateX(-50%);"
+      + "background:#222;color:#fff;padding:10px 16px;border-radius:8px;"
+      + "font:14px/1.4 system-ui;z-index:9999;box-shadow:0 4px 16px rgba(0,0,0,.3);"
+      + "max-width:80vw;text-align:center;";
+    document.body.append(t);
+  }
+  t.textContent = msg;
+  t.style.opacity = "1";
+  clearTimeout(toast._h);
+  toast._h = setTimeout(() => { t.style.transition = "opacity .4s"; t.style.opacity = "0"; }, 2500);
+}
 </script>
 </body>
 </html>
