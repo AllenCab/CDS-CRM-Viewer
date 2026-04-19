@@ -1,0 +1,519 @@
+<!doctype html>
+<!--
+  CDS-CRM-Local viewer
+  --------------------
+  Single-file, read-only timeline viewer. Loads crm.sqlite from the
+  shared OneDrive folder via the File System Access API (modern Edge /
+  Chrome) or a plain <input type="file"> fallback (every browser,
+  including iOS Safari).
+
+  No build step. No server. No subscription. Just open the file.
+
+  Tech:
+    * sql.js  (MIT)        — SQLite compiled to WebAssembly
+    * Vanilla JS + a tiny custom CSS system
+
+  How to upgrade:
+    * Drop sql-wasm.js / sql-wasm.wasm into ./assets/ to go offline.
+    * Add a write path by composing an envelope JSON and triggering a
+      download — the user drops it into envelopes/outbox/.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>CDS CRM — Local Viewer</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg:        #f7f7f9;
+    --panel:    #ffffff;
+    --ink:       #1a1a1f;
+    --muted:     #6b7280;
+    --accent:    #2c5282;
+    --accent-2:  #3182ce;
+    --border:    #e5e7eb;
+    --hover:     #eef2ff;
+    --shadow:    0 1px 2px rgba(0,0,0,.04), 0 4px 12px rgba(0,0,0,.06);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg:#0f1115; --panel:#181b22; --ink:#e7e9ee; --muted:#9aa3af;
+      --accent:#7cb6ff; --accent-2:#4c8dff; --border:#2a2f3a; --hover:#1f2430;
+      --shadow:0 1px 2px rgba(0,0,0,.3), 0 6px 24px rgba(0,0,0,.5);
+    }
+  }
+  * { box-sizing: border-box; }
+  html, body { margin:0; height:100%; background:var(--bg); color:var(--ink);
+    font: 15px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI",
+                   Roboto, "Helvetica Neue", Arial, sans-serif; }
+  header { display:flex; align-items:center; gap:12px; padding:10px 16px;
+    background:var(--panel); border-bottom:1px solid var(--border);
+    box-shadow:var(--shadow); position:sticky; top:0; z-index:5; }
+  header h1 { font-size:16px; margin:0; font-weight:600; letter-spacing:.2px; }
+  header .grow { flex:1; }
+  button, label.btn {
+    font-family:inherit; font-size:14px; padding:7px 12px;
+    border:1px solid var(--border); border-radius:8px; background:var(--panel);
+    color:var(--ink); cursor:pointer; box-shadow:var(--shadow);
+  }
+  button.primary, label.btn.primary { background:var(--accent); color:white; border-color:var(--accent); }
+  button:hover { background:var(--hover); }
+  main { display:grid; grid-template-columns: 320px 1fr; min-height:calc(100% - 51px); }
+  @media (max-width: 720px) {
+    main { grid-template-columns: 1fr; }
+    .pane.contacts { max-height:45vh; overflow:auto; border-right:none; border-bottom:1px solid var(--border); }
+  }
+  .pane { padding:14px 12px; overflow:auto; }
+  .pane.contacts { border-right:1px solid var(--border); background:var(--panel); }
+  .search { width:100%; padding:8px 10px; border:1px solid var(--border);
+    border-radius:8px; background:var(--bg); color:var(--ink); font:inherit; margin-bottom:10px; }
+  .contact-item {
+    padding:9px 10px; border-radius:8px; cursor:pointer;
+    border:1px solid transparent; margin-bottom:4px;
+  }
+  .contact-item:hover { background:var(--hover); }
+  .contact-item.active { background:var(--hover); border-color:var(--accent); }
+  .contact-item .name { font-weight:600; }
+  .contact-item .meta { color:var(--muted); font-size:12.5px; }
+  .empty { color:var(--muted); padding:24px; text-align:center; }
+  h2.section { font-size:13px; text-transform:uppercase; letter-spacing:.08em;
+    color:var(--muted); margin:18px 0 8px; }
+  .card { background:var(--panel); border:1px solid var(--border);
+    border-radius:10px; padding:12px 14px; margin-bottom:10px;
+    box-shadow:var(--shadow); }
+  .card .head { display:flex; align-items:center; gap:8px; }
+  .card .kind {
+    font-size:11px; text-transform:uppercase; letter-spacing:.06em;
+    padding:2px 6px; border-radius:6px; background:var(--hover);
+    color:var(--accent);
+  }
+  .card .when { color:var(--muted); font-size:12.5px; margin-left:auto; }
+  .card .subj { font-weight:600; margin-top:4px; }
+  .card .body { color:var(--muted); margin-top:4px; white-space:pre-wrap; font-size:14px; }
+  .badge { display:inline-block; padding:1px 6px; border-radius:6px;
+    background:var(--hover); color:var(--accent); font-size:12px; }
+  footer { padding:10px 16px; color:var(--muted); font-size:12.5px;
+    border-top:1px solid var(--border); background:var(--panel); }
+
+  /* ---- Log Activity sheet (slides up from bottom) ---- */
+  .sheet-backdrop { position:fixed; inset:0; background:rgba(0,0,0,.4);
+    display:none; z-index:10; }
+  .sheet-backdrop.open { display:block; }
+  .sheet { position:fixed; left:0; right:0; bottom:0; background:var(--panel);
+    border-top:1px solid var(--border); border-radius:16px 16px 0 0;
+    box-shadow:0 -4px 24px rgba(0,0,0,.2); padding:16px;
+    max-height:90vh; overflow:auto; transform:translateY(100%);
+    transition:transform .25s ease; z-index:11;
+    padding-bottom:calc(16px + env(safe-area-inset-bottom)); }
+  .sheet.open { transform:translateY(0); }
+  .sheet h2 { margin:0 0 12px; font-size:17px; }
+  .row { display:flex; flex-direction:column; gap:6px; margin-bottom:12px; }
+  .row label { font-size:12px; text-transform:uppercase; letter-spacing:.06em;
+    color:var(--muted); }
+  .row input, .row select, .row textarea {
+    font:inherit; padding:9px 11px; border:1px solid var(--border);
+    border-radius:8px; background:var(--bg); color:var(--ink); width:100%; }
+  .row textarea { resize:vertical; min-height:90px; }
+  .row-2 { display:grid; grid-template-columns:1fr 1fr; gap:10px; }
+  .actions { display:flex; gap:8px; justify-content:flex-end; margin-top:8px; }
+  .hint { font-size:12.5px; color:var(--muted); margin-top:6px; }
+
+  .fab { position:fixed; right:16px; bottom:calc(16px + env(safe-area-inset-bottom));
+    width:56px; height:56px; border-radius:28px; background:var(--accent);
+    color:white; border:none; font-size:28px; line-height:1;
+    box-shadow:0 6px 16px rgba(0,0,0,.25); cursor:pointer; z-index:6; }
+  .fab:disabled { opacity:.4; cursor:not-allowed; }
+</style>
+</head>
+<body>
+
+<header>
+  <h1>CDS CRM</h1>
+  <span class="grow"></span>
+  <label class="btn primary" for="dbFile">Open crm.sqlite…</label>
+  <input id="dbFile" type="file" accept=".sqlite,.db" hidden>
+  <button id="reloadBtn" title="Reload last file">Reload</button>
+</header>
+
+<main>
+  <aside class="pane contacts">
+    <input id="search" class="search" placeholder="Search contacts / accounts…" autocomplete="off">
+    <div id="contactList"><div class="empty">Open <code>crm.sqlite</code> to begin.</div></div>
+  </aside>
+
+  <section class="pane timeline">
+    <div id="contactHeader"></div>
+    <div id="timelineBody"><div class="empty">Pick a contact on the left.</div></div>
+  </section>
+</main>
+
+<footer>
+  Read-only · sql.js (WebAssembly) · No data leaves this device.
+</footer>
+
+<button id="fabLog" class="fab" title="Log activity" disabled>+</button>
+
+<div id="sheetBackdrop" class="sheet-backdrop"></div>
+<div id="sheet" class="sheet" role="dialog" aria-label="Log Activity">
+  <h2>Log Activity</h2>
+  <div class="row">
+    <label for="actContact">Contact</label>
+    <input id="actContact" list="contactOptions" autocomplete="off"
+           placeholder="Start typing a contact…">
+    <datalist id="contactOptions"></datalist>
+  </div>
+  <div class="row">
+    <label for="actDeal">Deal (optional)</label>
+    <select id="actDeal"><option value="">— none —</option></select>
+  </div>
+  <div class="row-2">
+    <div class="row">
+      <label for="actKind">Kind</label>
+      <select id="actKind">
+        <option value="call">Call</option>
+        <option value="note">Note</option>
+        <option value="meeting">Meeting</option>
+        <option value="email_out">Email (sent)</option>
+        <option value="email_in">Email (received)</option>
+        <option value="status_change">Status change</option>
+      </select>
+    </div>
+    <div class="row">
+      <label for="actDirection">Direction</label>
+      <select id="actDirection">
+        <option value="">—</option>
+        <option value="out">Outbound</option>
+        <option value="in">Inbound</option>
+      </select>
+    </div>
+  </div>
+  <div class="row">
+    <label for="actSubject">Subject</label>
+    <input id="actSubject" placeholder="Quick summary">
+  </div>
+  <div class="row">
+    <label for="actBody">Notes</label>
+    <textarea id="actBody" placeholder="What happened? Use Dictation 🎙"></textarea>
+  </div>
+  <div class="actions">
+    <button id="sheetCancel">Cancel</button>
+    <button id="sheetSave" class="primary">Save → Share</button>
+  </div>
+  <div class="hint">
+    Saving builds an envelope. On iPhone, tap <b>Share</b> →
+    <b>Save to Files</b> → pick
+    <code>OneDrive › CDS-CRM › Library › envelopes › outbox</code>.
+    On a desktop, the file downloads — drop it into the same outbox folder.
+    Within a minute the coordinator applies it.
+  </div>
+</div>
+
+<script>
+// --- sql.js loader ----------------------------------------------------
+// Try local copy first, fall back to CDN. Drop sql-wasm.js + sql-wasm.wasm
+// into ./assets/ to go fully offline.
+const SQL_LOCAL = "./assets/sql-wasm.js";
+const SQL_CDN   = "https://cdnjs.cloudflare.com/ajax/libs/sql.js/1.10.3/sql-wasm.js";
+
+function loadScript(src) {
+  return new Promise((resolve, reject) => {
+    const s = document.createElement("script");
+    s.src = src; s.onload = resolve; s.onerror = reject;
+    document.head.appendChild(s);
+  });
+}
+
+async function getSql() {
+  let usingLocal = true;
+  try { await loadScript(SQL_LOCAL); }
+  catch { usingLocal = false; await loadScript(SQL_CDN); }
+  return window.initSqlJs({
+    locateFile: f => usingLocal
+      ? "./assets/" + f
+      : `https://cdnjs.cloudflare.com/ajax/libs/sql.js/1.10.3/${f}`
+  });
+}
+
+// --- App state --------------------------------------------------------
+let SQL = null;
+let db  = null;
+let lastFileHandle = null;
+let activeContactId = null;
+
+// --- UI helpers -------------------------------------------------------
+const $ = sel => document.querySelector(sel);
+function el(tag, props={}, ...kids) {
+  const n = document.createElement(tag);
+  Object.assign(n, props);
+  for (const k of kids) n.append(k);
+  return n;
+}
+function fmtDate(iso) {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (isNaN(d)) return iso;
+  return d.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
+}
+
+// --- DB -> rows -------------------------------------------------------
+function exec(sql, params=[]) {
+  const stmt = db.prepare(sql);
+  stmt.bind(params);
+  const rows = [];
+  while (stmt.step()) rows.push(stmt.getAsObject());
+  stmt.free();
+  return rows;
+}
+
+function refreshContacts(filter="") {
+  const list = $("#contactList");
+  list.innerHTML = "";
+  let rows;
+  if (filter.trim()) {
+    rows = exec(`
+      SELECT c.id, c.external_key AS name, c.email, a.external_key AS account
+      FROM contacts c LEFT JOIN accounts a ON a.id = c.account_id
+      WHERE c.external_key LIKE ? OR IFNULL(a.external_key,'') LIKE ? OR IFNULL(c.email,'') LIKE ?
+      ORDER BY c.external_key LIMIT 500`,
+      [`%${filter}%`, `%${filter}%`, `%${filter}%`]);
+  } else {
+    rows = exec(`
+      SELECT c.id, c.external_key AS name, c.email, a.external_key AS account
+      FROM contacts c LEFT JOIN accounts a ON a.id = c.account_id
+      ORDER BY c.external_key LIMIT 500`);
+  }
+  if (!rows.length) {
+    list.append(el("div", { className:"empty" }, "No contacts."));
+    return;
+  }
+  for (const r of rows) {
+    const item = el("div", { className: "contact-item" + (r.id === activeContactId ? " active" : "") },
+      el("div", { className:"name" }, r.name || "(unnamed)"),
+      el("div", { className:"meta" }, [r.account, r.email].filter(Boolean).join(" · "))
+    );
+    item.addEventListener("click", () => selectContact(r.id));
+    list.append(item);
+  }
+}
+
+function selectContact(id) {
+  activeContactId = id;
+  document.querySelectorAll(".contact-item").forEach(n => n.classList.remove("active"));
+  refreshContacts($("#search").value);
+
+  const c = exec(`
+    SELECT c.*, a.external_key AS account_name
+    FROM contacts c LEFT JOIN accounts a ON a.id = c.account_id
+    WHERE c.id = ?`, [id])[0];
+  const head = $("#contactHeader");
+  head.innerHTML = "";
+  if (!c) return;
+  head.append(
+    el("h2", { style:"margin:0 0 4px;font-size:20px;" }, c.external_key || "(unnamed)"),
+    el("div", { className:"meta", style:"color:var(--muted);" },
+      [c.account_name && "Account: " + c.account_name,
+       c.email, c.phone_office, c.phone_mobile].filter(Boolean).join(" · "))
+  );
+
+  const body = $("#timelineBody");
+  body.innerHTML = "";
+  body.append(el("h2", { className:"section" }, "Timeline"));
+  const acts = exec(`
+    SELECT occurred_at, kind, direction, owner, subject, body
+    FROM activities WHERE contact_id = ?
+    ORDER BY occurred_at DESC LIMIT 200`, [id]);
+  if (!acts.length) {
+    body.append(el("div", { className:"empty" }, "No activity yet."));
+    return;
+  }
+  for (const a of acts) {
+    body.append(
+      el("div", { className:"card" },
+        el("div", { className:"head" },
+          el("span", { className:"kind" }, a.kind || "?"),
+          a.direction ? el("span", { className:"badge" }, a.direction) : "",
+          el("span", { className:"when" }, fmtDate(a.occurred_at))
+        ),
+        a.subject ? el("div", { className:"subj" }, a.subject) : "",
+        a.body    ? el("div", { className:"body" }, a.body)   : ""
+      )
+    );
+  }
+}
+
+// --- File loading -----------------------------------------------------
+async function openFromInput(file) {
+  try {
+    const buf = await file.arrayBuffer();
+    if (!SQL) SQL = await getSql();
+    if (db) db.close();
+    db = new SQL.Database(new Uint8Array(buf));
+    lastFileHandle = file;
+    refreshContacts();
+    document.getElementById("fabLog").disabled = false;
+  } catch (err) {
+    console.error("openFromInput failed:", err);
+    const list = document.getElementById("contactList");
+    if (list) list.innerHTML =
+      `<div class="empty" style="color:#b00;white-space:pre-wrap;text-align:left;">`
+      + `Failed to open database:\n${err && err.message ? err.message : err}</div>`;
+  }
+}
+
+$("#dbFile").addEventListener("change", e => {
+  const f = e.target.files[0]; if (f) openFromInput(f);
+});
+$("#reloadBtn").addEventListener("click", () => {
+  if (lastFileHandle) openFromInput(lastFileHandle);
+});
+$("#search").addEventListener("input", e => refreshContacts(e.target.value));
+
+// =====================================================================
+// Log Activity (write path via envelope download / iOS Share Sheet)
+// =====================================================================
+const sheet     = $("#sheet");
+const backdrop  = $("#sheetBackdrop");
+const fab       = $("#fabLog");
+const inContact = $("#actContact");
+const dlContact = $("#contactOptions");
+const inDeal    = $("#actDeal");
+
+function openSheet() {
+  populateContactOptions();
+  // Pre-fill the contact field if one is selected on the left.
+  if (activeContactId) {
+    const r = exec("SELECT external_key FROM contacts WHERE id = ?",
+                   [activeContactId])[0];
+    if (r) { inContact.value = r.external_key; refreshDeals(); }
+  }
+  sheet.classList.add("open");
+  backdrop.classList.add("open");
+}
+function closeSheet() {
+  sheet.classList.remove("open");
+  backdrop.classList.remove("open");
+}
+
+function populateContactOptions() {
+  if (!db) return;
+  dlContact.innerHTML = "";
+  const rows = exec(`
+    SELECT c.external_key AS name, IFNULL(a.external_key,'') AS account
+    FROM contacts c LEFT JOIN accounts a ON a.id = c.account_id
+    ORDER BY c.external_key`);
+  for (const r of rows) {
+    const opt = document.createElement("option");
+    opt.value = r.name;
+    if (r.account) opt.label = r.account;
+    dlContact.append(opt);
+  }
+}
+
+function refreshDeals() {
+  inDeal.innerHTML = '<option value="">— none —</option>';
+  const name = inContact.value.trim();
+  if (!db || !name) return;
+  const rows = exec(`
+    SELECT d.external_key
+    FROM deals d
+    LEFT JOIN contacts c ON c.id = d.contact_id
+    LEFT JOIN accounts a ON a.id = d.account_id
+    WHERE c.external_key = ? OR a.id = (
+      SELECT account_id FROM contacts WHERE external_key = ?
+    )
+    ORDER BY d.external_key LIMIT 200`, [name, name]);
+  for (const r of rows) {
+    const opt = document.createElement("option");
+    opt.value = r.external_key; opt.textContent = r.external_key;
+    inDeal.append(opt);
+  }
+}
+
+function nowIsoUtc() {
+  return new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
+}
+function envelopeId() {
+  const ts = nowIsoUtc().replace(/[:.]/g, "-").replace("Z", "");
+  const hex = Math.random().toString(16).slice(2, 8);
+  return `${ts}_viewer_${hex}`;
+}
+
+function buildEnvelope() {
+  const contactName = inContact.value.trim();
+  if (!contactName) { alert("Please pick a contact."); return null; }
+  const row = exec(
+    "SELECT id FROM contacts WHERE external_key = ?", [contactName])[0];
+  if (!row) {
+    alert(`Contact "${contactName}" not found.\nPick from the suggestions.`);
+    return null;
+  }
+  const dealName = inDeal.value.trim();
+  let dealId = null;
+  if (dealName) {
+    const d = exec(
+      "SELECT id FROM deals WHERE external_key = ?", [dealName])[0];
+    if (d) dealId = d.id;
+  }
+  const subject = $("#actSubject").value.trim();
+  const body    = $("#actBody").value.trim();
+  if (!subject && !body) {
+    alert("Add a subject or notes."); return null;
+  }
+  const values = {
+    kind:        $("#actKind").value,
+    direction:   $("#actDirection").value || null,
+    owner:       "viewer",
+    contact_id:  row.id,
+    deal_id:     dealId,
+    subject:     subject || null,
+    body:        body || null,
+    occurred_at: nowIsoUtc()
+  };
+  return {
+    envelope_id: envelopeId(),
+    created_at:  nowIsoUtc(),
+    actor:       "viewer",
+    source:      "viewer.ios",
+    ops: [{ op: "upsert", entity: "activities",
+            key: { id: null }, values }]
+  };
+}
+
+function shareEnvelope(env) {
+  const json = JSON.stringify(env, null, 2);
+  const filename = `${env.envelope_id}.json`;
+  const blob = new Blob([json], { type: "application/json" });
+
+  // Prefer the Web Share API with file (works on iOS Safari → Save to Files).
+  const file = new File([blob], filename, { type: "application/json" });
+  if (navigator.canShare && navigator.canShare({ files: [file] })) {
+    navigator.share({ files: [file], title: "CRM envelope" })
+      .then(() => closeSheet())
+      .catch(() => fallbackDownload(blob, filename));
+    return;
+  }
+  fallbackDownload(blob, filename);
+}
+
+function fallbackDownload(blob, filename) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url; a.download = filename;
+  document.body.append(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 5000);
+  closeSheet();
+}
+
+fab.addEventListener("click", openSheet);
+backdrop.addEventListener("click", closeSheet);
+$("#sheetCancel").addEventListener("click", closeSheet);
+$("#sheetSave").addEventListener("click", () => {
+  const env = buildEnvelope();
+  if (env) shareEnvelope(env);
+});
+inContact.addEventListener("change", refreshDeals);
+inContact.addEventListener("input", refreshDeals);
+</script>
+</body>
+</html>
